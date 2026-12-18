@@ -3,16 +3,16 @@ title: "System Overview"
 aliases:
   - "System Overview"
 note_type: "system"
-last_compiled: 2026-09-30
+last_compiled: 2026-12-18
 ---
 
 # System Overview
 
-- Last refreshed: 2026-09-30
-- Immutable source files tracked: 329
-- Unique source pages: 321
+- Last refreshed: 2026-12-18
+- Immutable source files tracked: 358
+- Unique source pages: 350
 - Duplicate source variants merged into canonical pages: 8
-- Concept articles: 47
+- Concept articles: 51
 
 ## Main Pipeline
 

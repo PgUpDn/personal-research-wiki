@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
@@ -12,7 +13,7 @@ import zipfile
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from wiki_pipeline import detect_title, load_config, note_blurb, parse_root_arg, read_text, slugify, strip_frontmatter
 
@@ -286,7 +287,12 @@ def record_lookup_values(record: dict[str, object]) -> set[str]:
     return {value.strip().lower() for value in values if value.strip()}
 
 
-def build_records(root: Path, okf_root: Path, active_project_stale_days: int) -> list[dict[str, object]]:
+def build_records(
+    root: Path,
+    okf_root: Path,
+    active_project_stale_days: int,
+    external_destinations: dict[Path, Path] | None = None,
+) -> list[dict[str, object]]:
     records = []
     for source_path in collect_native_documents(root):
         markdown_text = read_text(source_path)
@@ -336,7 +342,15 @@ def build_records(root: Path, okf_root: Path, active_project_stale_days: int) ->
             linked = lookup.get(target.lower()) or lookup.get(label.lower()) or native_path_to_record.get(target)
             if not linked and raw_value in raw_to_source and raw_to_source[raw_value] is not record:
                 linked = raw_to_source[raw_value]
-            if linked and linked is not record:
+            external_candidate = local_resource_path(target, Path(record["source_path"]), root, provenance=True)
+            external_destination = (external_destinations or {}).get(external_candidate)
+            if external_destination:
+                resource = relative_bundle_path(external_destination, destination)
+                title = Path(target).stem or label
+                entry_id = source_id(raw_value)
+                modified = file_timestamp(external_candidate) if external_candidate.is_file() else None
+                author = None
+            elif linked and linked is not record:
                 resource = f"/{linked['path']}"
                 title = str(linked["title"])
                 entry_id = scalar_field(str(linked["markdown_text"]), "source_id") or source_id(raw_value)
@@ -379,6 +393,243 @@ def build_records(root: Path, okf_root: Path, active_project_stale_days: int) ->
     return sorted(records, key=lambda item: (COLLECTIONS.index(Path(str(item["path"])).parts[0]), str(item["title"]).lower()))
 
 
+
+def split_markdown_target(raw: str) -> tuple[str, str]:
+    """Keep an optional link title separate from the actual, possibly spaced path."""
+    raw = raw.strip()
+    if raw.startswith("<") and ">" in raw:
+        target, rest = raw[1:].split(">", 1)
+        return target, rest
+    match = re.match(r"^(.*?)(\s+[\"'][^\"']*[\"'])$", raw)
+    return (match.group(1), match.group(2)) if match else (raw, "")
+
+
+def local_resource_path(value: str, native_path: Path, root: Path, provenance: bool = False) -> Path | None:
+    target, _ = split_markdown_target(value)
+    if target.startswith(("#", "//")) or re.match(r"^(?!file:)[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+        return None
+    if target.startswith("file:"):
+        parsed = urlsplit(target)
+        if parsed.netloc not in {"", "localhost"}:
+            return None
+        path_part = unquote(parsed.path)
+    else:
+        path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    if not path_part:
+        return None
+    path = Path(os.path.expanduser(path_part))
+    if path.is_absolute():
+        return path.resolve()
+    if provenance:
+        # Native wiki provenance is repository-relative; external document metadata
+        # is conventionally relative to that document instead.
+        base = root if native_path.is_relative_to(root) else native_path.parent
+    else:
+        base = native_path.parent
+    return (base / path).resolve()
+
+
+def relative_bundle_path(target: Path, destination: Path) -> str:
+    return Path(os.path.relpath(target, start=destination.parent)).as_posix()
+
+
+def prose_segments(markdown_text: str):
+    """Yield text outside fenced and inline code, for reference discovery/audits."""
+    in_fence = False
+    marker = ""
+    for line in strip_frontmatter(markdown_text).splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            current = stripped[:3]
+            if not in_fence:
+                in_fence, marker = True, current
+            elif current == marker:
+                in_fence = False
+            continue
+        if not in_fence:
+            for segment in re.split(r"(`+[^`]*`+)", line):
+                if not (segment.startswith("`") and segment.endswith("`")):
+                    yield segment
+
+
+def clickable_markdown_targets(markdown_text: str) -> list[str]:
+    return [split_markdown_target(match.group("target"))[0]
+            for segment in prose_segments(markdown_text)
+            for match in MARKDOWN_LINK_RE.finditer(segment)]
+
+
+HTML_ATTRIBUTE_RE = re.compile(r"(?P<prefix>\b(?:src|href|poster|data)\s*=\s*)(?P<quote>[\"'])(?P<target>.*?)(?P=quote)", re.IGNORECASE)
+CSS_URL_RE = re.compile(r"url\(\s*(?P<quote>[\"']?)(?P<target>[^)\"']+)(?P=quote)\s*\)", re.IGNORECASE)
+
+
+def html_local_targets(text: str) -> list[str]:
+    targets = [html.unescape(match.group("target")) for match in HTML_ATTRIBUTE_RE.finditer(text)]
+    targets.extend(html.unescape(match.group("target").strip()) for match in CSS_URL_RE.finditer(text))
+    return targets
+
+
+def external_roots(config: dict[str, object]) -> dict[str, Path]:
+    configured = config.get("okf_external_roots", {})
+    if not isinstance(configured, dict):
+        raise ValueError("okf_external_roots must map stable labels to absolute directories")
+    roots = {}
+    for label, value in sorted(configured.items()):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", str(label)):
+            raise ValueError(f"Invalid OKF external-root label: {label}")
+        path = Path(os.path.expanduser(str(value)))
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError(f"OKF external root {label} must be an existing absolute directory")
+        roots[str(label)] = path.resolve()
+    return roots
+
+
+def external_location(path: Path | None, roots: dict[str, Path]) -> tuple[str, Path] | None:
+    if path is None:
+        return None
+    # Prefer the most specific root if an explicit configuration overlaps.
+    for label, base in sorted(roots.items(), key=lambda item: (-len(item[1].parts), item[0])):
+        if path.is_relative_to(base):
+            return label, path.relative_to(base)
+    return None
+
+
+def collect_external_resources(
+    root: Path, config: dict[str, object], native_records: list[dict[str, object]],
+) -> tuple[dict[Path, Path], list[dict[str, object]], list[dict[str, str]]]:
+    """Copy only explicit references and their offline dependency closure; never walk roots."""
+    roots = external_roots(config)
+    if not roots:
+        return {}, [], []
+    destinations: dict[Path, Path] = {}
+    entries: dict[Path, dict[str, object]] = {}
+    issues: list[dict[str, str]] = []
+    issue_keys = set()
+    pending: list[Path] = []
+    native_paths = {Path(record["source_path"]).resolve() for record in native_records}
+
+    def select(value: str, origin: Path, kind: str) -> None:
+        candidate = local_resource_path(value, origin, root, provenance=kind == "provenance")
+        if candidate is None:
+            return
+        location = external_location(candidate, roots)
+        if not location:
+            # Native wiki links remain governed by the existing exporter. Report
+            # out-of-scope local dependencies of selected external documents only.
+            if origin not in native_paths and candidate not in native_paths:
+                issue = {"source": destinations[origin].as_posix(), "target": value, "kind": kind,
+                         "reason": "outside_allowed_roots"}
+                key = tuple(issue.values())
+                if key not in issue_keys:
+                    issues.append(issue)
+                    issue_keys.add(key)
+            return
+        label, relative = location
+        if not candidate.exists():
+            issue = {"source": destinations[origin].as_posix() if origin in destinations else origin.relative_to(root).as_posix(),
+                     "target": value, "kind": kind, "reason": "missing_local_resource"}
+            key = tuple(issue.values())
+            if key not in issue_keys:
+                issues.append(issue)
+                issue_keys.add(key)
+            return
+        reference = {"source": destinations[origin].as_posix() if origin in destinations else origin.relative_to(root).as_posix(),
+                     "target": value, "kind": kind}
+        if candidate in entries:
+            if reference not in entries[candidate]["references"]:
+                entries[candidate]["references"].append(reference)
+            return
+        destination = Path("sources/external") / label / relative
+        is_directory = candidate.is_dir()
+        if is_directory:
+            # A directory reference is an index of already selected children, not
+            # authorization to ingest its entire tree.
+            destination = destination / "_bundle-index.md"
+        destinations[candidate] = destination
+        entries[candidate] = {
+            "path": destination.as_posix(), "root": label,
+            "source_relative_path": relative.as_posix(),
+            "kind": "directory_index" if is_directory else "file", "references": [reference],
+        }
+        if candidate.is_file():
+            pending.append(candidate)
+
+    for record in native_records:
+        origin = Path(record["source_path"])
+        for target in clickable_markdown_targets(str(record["markdown_text"])):
+            select(target, origin, "markdown_link")
+        for value in list(dict.fromkeys(record["native_sources"] + list_field(str(record["markdown_text"]), "context_files"))):
+            target, _ = strip_wikilink(str(value))
+            select(target, origin, "provenance")
+
+    processed = set()
+    while pending:
+        origin = pending.pop()
+        if origin in processed:
+            continue
+        processed.add(origin)
+        suffix = origin.suffix.lower()
+        if suffix in {".md", ".markdown"}:
+            text = read_text(origin)
+            for target in clickable_markdown_targets(text):
+                select(target, origin, "markdown_link")
+            for value in list_field(text, "sources"):
+                target, _ = strip_wikilink(value)
+                select(target, origin, "provenance")
+        elif suffix in {".html", ".htm", ".css"}:
+            for target in html_local_targets(read_text(origin)):
+                select(target, origin, "html_asset")
+
+    inventory = []
+    for origin, entry in sorted(entries.items(), key=lambda pair: str(pair[1]["path"])):
+        if origin.is_file():
+            entry["source_sha256"] = hashlib.sha256(origin.read_bytes()).hexdigest()
+            entry["source_size_bytes"] = origin.stat().st_size
+        entry["source_path"] = origin
+        inventory.append(entry)
+    return destinations, inventory, sorted(issues, key=lambda item: tuple(item.values()))
+
+
+def external_document_records(inventory: list[dict[str, object]], destinations: dict[Path, Path]) -> list[dict[str, object]]:
+    records = []
+    for entry in inventory:
+        source_path = Path(entry["source_path"])
+        is_directory = entry["kind"] == "directory_index"
+        if not is_directory and source_path.suffix.lower() not in {".md", ".markdown"}:
+            continue
+        destination = Path(str(entry["path"]))
+        if is_directory:
+            lines = [f"# {source_path.name}", "", "Selected files included in this export:", ""]
+            for child in inventory:
+                child_path = Path(child["source_path"])
+                if child_path != source_path and child_path.is_relative_to(source_path):
+                    href = markdown_target(relative_bundle_path(Path(str(child["path"])), destination))
+                    lines.append(f"* [{child_path.relative_to(source_path).as_posix()}]({href})")
+            text = "\n".join(lines) + "\n"
+        else:
+            text = read_text(source_path)
+        records.append({
+            "source_path": source_path, "native_path": f"external:{entry['root']}/{entry['source_relative_path']}",
+            "path": entry["path"], "id": destination.with_suffix("").as_posix(),
+            "title": source_path.name if is_directory else detect_title(text, source_path),
+            "description": "Selected external directory contents." if is_directory else compact_text(note_blurb(text)),
+            "note_type": "external", "type": "External Document Directory" if is_directory else "External Research Document",
+            "status": "stable", "stale_after": None, "generated_at": file_timestamp(source_path),
+            "aliases": [], "tags": [], "native_sources": [], "markdown_text": text,
+            "sources": [
+                {"id": source_id(value),
+                 "resource": relative_bundle_path(destinations[candidate], destination)
+                             if candidate in destinations else value,
+                 "title": Path(value).stem}
+                for value in list_field(text, "sources")
+                for candidate in [local_resource_path(strip_wikilink(value)[0], source_path, source_path.parent, provenance=True)]
+            ],
+            "resource": None, "related": [], "external_snapshot": True, "directory_index": is_directory,
+            "snapshot_source": {"root": entry["root"], "path": entry["source_relative_path"],
+                                "sha256": entry.get("source_sha256")},
+        })
+    return records
+
+
 def normalize_anchor(anchor: str) -> str:
     return f"#{slugify(anchor)}" if anchor else ""
 
@@ -410,19 +661,26 @@ def rewrite_markdown_target(
     okf_root: Path,
     source_to_destination: dict[Path, Path],
 ) -> str:
-    wrapped = raw_target.startswith("<") and raw_target.endswith(">")
-    target = raw_target[1:-1] if wrapped else raw_target
+    target, title_suffix = split_markdown_target(raw_target)
+    candidate = local_resource_path(target, native_path, root)
+    mapped = source_to_destination.get(candidate)
+    # Mapped external references must be checked before the absolute-path guard.
+    # Their original anchors are retained exactly, including percent escapes.
+    if mapped and mapped.parts[:2] == ("sources", "external"):
+        suffix_start = min((target.index(char) for char in "?#" if char in target), default=len(target))
+        return markdown_target(relative_bundle_path(mapped, destination) + target[suffix_start:]) + title_suffix
     if target.startswith(("http://", "https://", "mailto:", "tel:", "#", "/")):
         return raw_target
-    if re.search(r"\s+[\"'].*[\"']$", target):
+    if title_suffix:
         return raw_target
     path_part, separator, anchor = target.partition("#")
-    candidate = (native_path.parent / unquote(path_part)).resolve()
-    mapped = source_to_destination.get(candidate)
     if mapped:
-        rewritten = f"/{mapped.as_posix()}{normalize_anchor(anchor) if separator else ''}"
-        return rewritten
-    if candidate.exists():
+        return f"/{mapped.as_posix()}{normalize_anchor(anchor) if separator else ''}"
+    if not native_path.is_relative_to(root):
+        # Missing/out-of-scope dependencies of a snapshot stay recognizable and
+        # are reported in the inventory instead of being redirected to this host.
+        return raw_target
+    if candidate and candidate.exists():
         physical_destination = okf_root / destination
         relative = Path(os.path.relpath(candidate, start=physical_destination.parent.resolve())).as_posix()
         if separator:
@@ -515,6 +773,7 @@ def render_frontmatter(record: dict[str, object]) -> str:
 
     extensions: list[tuple[str, object] | None] = [
         ("native_path", record["native_path"]),
+        ("snapshot_source", record.get("snapshot_source")),
         ("native_note_type", record["note_type"]),
         ("native_schema_version", scalar_field(markdown_text, "schema_version")),
         ("aliases", record.get("aliases") or None),
@@ -553,6 +812,8 @@ def render_document(
     title_lookup: dict[str, dict[str, object]],
     source_to_destination: dict[Path, Path],
 ) -> str:
+    if record.get("directory_index"):
+        return render_frontmatter(record) + str(record["markdown_text"])
     body = normalize_body_links(
         strip_frontmatter(str(record["markdown_text"])),
         Path(record["source_path"]),
@@ -576,8 +837,8 @@ def render_collection_index(collection: str, records: list[dict[str, object]]) -
     }
     lines = [f"# {title}", "", descriptions[collection], ""]
     for record in sorted(records, key=lambda item: str(item["title"]).lower()):
-        filename = Path(str(record["path"])).name
-        lines.append(f"* [{record['title']}]({filename}) - {record['description']}")
+        filename = Path(str(record["path"])).relative_to(collection).as_posix()
+        lines.append(f"* [{record['title']}]({markdown_target(filename)}) - {record['description']}")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -697,7 +958,7 @@ def is_valid_timestamp(value: object) -> bool:
 
 
 def markdown_links(markdown_text: str) -> list[str]:
-    return [match.group("target").strip("<>").split()[0] for match in MARKDOWN_LINK_RE.finditer(markdown_text)]
+    return clickable_markdown_targets(markdown_text)
 
 
 def validate_okf_bundle(bundle_root: Path, now: datetime | None = None) -> dict[str, object]:
@@ -799,7 +1060,10 @@ def resolve_bundle_target(bundle_root: Path, source_path: Path, target: str) -> 
     return candidate if candidate.exists() else None
 
 
-def build_manifest(bundle_root: Path, records: list[dict[str, object]], generated_at: str, conformance: dict[str, object]) -> dict[str, object]:
+def build_manifest(
+    bundle_root: Path, records: list[dict[str, object]], generated_at: str, conformance: dict[str, object],
+    external_inventory: list[dict[str, object]] | None = None, external_issues: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
     now = datetime.now(timezone.utc)
     documents = []
     path_to_id = {str(record["path"]): str(record["id"]) for record in records}
@@ -881,6 +1145,18 @@ def build_manifest(bundle_root: Path, records: list[dict[str, object]], generate
         "summary": summary,
         "documents": documents,
         "relationships": edge_records,
+        "external_resources": {
+            "files": [{key: value for key, value in entry.items() if key != "source_path"}
+                      for entry in external_inventory or []],
+            "issues": external_issues or [],
+            "summary": {
+                "files": sum(entry["kind"] == "file" for entry in external_inventory or []),
+                "directory_indexes": sum(entry["kind"] == "directory_index" for entry in external_inventory or []),
+                "source_bytes": sum(int(entry.get("source_size_bytes", 0)) for entry in external_inventory or []),
+                "unresolved_document_references": sum(item["kind"] != "html_asset" for item in external_issues or []),
+                "unresolved_capture_references": sum(item["kind"] == "html_asset" for item in external_issues or []),
+            },
+        },
     }
 
 
@@ -905,8 +1181,12 @@ def export_okf(root: Path) -> dict[str, object]:
     bundle_root.mkdir(parents=True, exist_ok=True)
 
     records = build_records(root, bundle_root, stale_days)
+    external_destinations, external_inventory, external_issues = collect_external_resources(root, config, records)
+    if external_destinations:
+        records = build_records(root, bundle_root, stale_days, external_destinations)
+        records.extend(external_document_records(external_inventory, external_destinations))
     title_lookup: dict[str, dict[str, object]] = {}
-    source_to_destination: dict[Path, Path] = {}
+    source_to_destination: dict[Path, Path] = dict(external_destinations)
     for record in records:
         for value in record_lookup_values(record):
             title_lookup.setdefault(value, record)
@@ -918,6 +1198,32 @@ def export_okf(root: Path) -> dict[str, object]:
             "projects": {"path": "projects/index.md"},
         }
     )
+
+    for entry in external_inventory:
+        source_path = Path(entry["source_path"])
+        if entry["kind"] != "file" or source_path.suffix.lower() in {".md", ".markdown"}:
+            continue
+        destination = bundle_root / str(entry["path"])
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source_path.suffix.lower() in {".html", ".htm", ".css"}:
+            # Saved website captures sometimes contain non-UTF-8 bytes. Keep all
+            # bytes outside rewritten link attributes intact.
+            text = source_path.read_bytes().decode("utf-8", errors="surrogateescape")
+            def rewrite_asset(match):
+                raw = html.unescape(match.group("target"))
+                candidate = local_resource_path(raw, source_path, root)
+                mapped = external_destinations.get(candidate)
+                if mapped:
+                    suffix_start = min((raw.index(char) for char in "?#" if char in raw), default=len(raw))
+                    replacement = relative_bundle_path(mapped, Path(str(entry["path"]))) + raw[suffix_start:]
+                    encoded = html.escape(replacement, quote=True) if match.re is HTML_ATTRIBUTE_RE else replacement
+                    return match.group(0).replace(match.group("target"), encoded, 1)
+                return match.group(0)
+            text = HTML_ATTRIBUTE_RE.sub(rewrite_asset, text)
+            text = CSS_URL_RE.sub(rewrite_asset, text)
+            destination.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+        else:
+            shutil.copyfile(source_path, destination)
 
     for record in records:
         destination = bundle_root / str(record["path"])
@@ -933,13 +1239,27 @@ def export_okf(root: Path) -> dict[str, object]:
         collection_dir.mkdir(parents=True, exist_ok=True)
         (collection_dir / "index.md").write_text(render_collection_index(collection, members), encoding="utf-8")
 
+    for entry in external_inventory:
+        exported = bundle_root / str(entry["path"])
+        entry["export_sha256"] = hashlib.sha256(exported.read_bytes()).hexdigest()
+        entry["export_size_bytes"] = exported.stat().st_size
+
     generated_at = utc_timestamp()
     (bundle_root / "log.md").write_text(render_log(root, generated_at, len(records)), encoding="utf-8")
     preliminary = validate_okf_bundle(bundle_root)
-    manifest = build_manifest(bundle_root, records, generated_at, preliminary)
+    manifest = build_manifest(bundle_root, records, generated_at, preliminary, external_inventory, external_issues)
     (bundle_root / "index.md").write_text(render_root_index(records, manifest["summary"]), encoding="utf-8")
     conformance = validate_okf_bundle(bundle_root)
-    manifest = build_manifest(bundle_root, records, generated_at, conformance)
+    if external_issues:
+        document_issues = sum(item["kind"] != "html_asset" for item in external_issues)
+        capture_issues = len(external_issues) - document_issues
+        if document_issues:
+            conformance["warnings"].append({"path": "manifest.json", "message":
+                f"{document_issues} local external-document references are missing or outside allowed roots; see external_resources.issues."})
+        if capture_issues:
+            conformance["warnings"].append({"path": "manifest.json", "message":
+                f"{capture_issues} pre-existing local website-capture references are unavailable; see external_resources.issues. No online resources were fetched."})
+    manifest = build_manifest(bundle_root, records, generated_at, conformance, external_inventory, external_issues)
     (bundle_root / "index.md").write_text(render_root_index(records, manifest["summary"]), encoding="utf-8")
     (bundle_root / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (bundle_root / "conformance.json").write_text(json.dumps(conformance, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -956,6 +1276,7 @@ def export_okf(root: Path) -> dict[str, object]:
         "conformance": conformance,
         "summary": manifest["summary"],
         "manifest": manifest,
+        "external_resources": manifest["external_resources"]["summary"],
     }
 
 

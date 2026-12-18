@@ -123,6 +123,42 @@ class ProjectExportTest(unittest.TestCase):
 
 
 class MarkdownAssetExportTest(unittest.TestCase):
+    def test_external_assets_with_same_name_keep_distinct_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "vault"
+            root.mkdir()
+            export_root = root / "output/html"
+            first = base / "first/manifest.json"
+            second = base / "second/manifest.json"
+            first.parent.mkdir()
+            second.parent.mkdir()
+            first.write_text('{"id":1}\n', encoding="utf-8")
+            second.write_text('{"id":2}\n', encoding="utf-8")
+            first.chmod(0o444)
+
+            first_target = export_html.copy_asset(first, root, export_root)
+            second_target = export_html.copy_asset(second, root, export_root)
+
+            self.assertNotEqual(first_target, second_target)
+            self.assertEqual((export_root / first_target).read_bytes(), first.read_bytes())
+            self.assertEqual((export_root / second_target).read_bytes(), second.read_bytes())
+
+    def test_repeated_read_only_asset_link_reuses_export_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "manifest.json"
+            source.write_text('{"id":1}\n', encoding="utf-8")
+            source.chmod(0o444)
+            export_root = root / "output/html"
+
+            first_target = export_html.copy_asset(source, root, export_root)
+            second_target = export_html.copy_asset(source, root, export_root)
+
+            self.assertEqual(first_target, second_target)
+            self.assertEqual((export_root / first_target).read_bytes(), source.read_bytes())
+            self.assertEqual(source.stat().st_mode & 0o777, 0o444)
+
     def test_angle_wrapped_local_markdown_link_is_copied(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

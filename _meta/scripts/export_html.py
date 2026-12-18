@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -361,13 +362,19 @@ def relative_href(target: Path, current_export_path: Path) -> str:
 
 
 def copy_asset(source_abs: Path, root: Path, export_root: Path) -> Path:
+    resolved_source = source_abs.resolve()
     try:
-        rel = source_abs.resolve().relative_to(root.resolve())
+        rel = resolved_source.relative_to(root.resolve())
     except ValueError:
-        rel = Path(source_abs.name)
+        source_key = hashlib.sha256(os.fsencode(resolved_source)).hexdigest()
+        rel = Path("_external") / source_key / resolved_source.name
     destination_rel = Path("_files") / rel
     destination = export_root / destination_rel
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # Each export uses a fresh build directory. Repeated links share the first
+    # snapshot, including assets whose original read-only mode is preserved.
+    if destination.is_file():
+        return destination_rel
     shutil.copy2(source_abs, destination)
     return destination_rel
 

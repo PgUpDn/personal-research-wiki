@@ -1,13 +1,13 @@
 {
+  "data_version": 2,
   "command_timeout": 5,
   "templates_folder": "Templates/Templater",
   "templates_pairs": [],
-  "trigger_on_file_creation": false,
+  "trigger_on_file_creation_mode": "none",
   "auto_jump_to_cursor": true,
-  "enable_system_commands": false,
+  "jump_to_cursor_after_file_name": false,
   "shell_path": "",
   "user_scripts_folder": "Templates/scripts",
-  "enable_folder_templates": false,
   "folder_templates": [
     {
       "folder": "raw",
@@ -22,15 +22,11 @@
       "template": "Templates/Templater/Output Report.md"
     }
   ],
-  "enable_file_templates": false,
-  "file_templates": [
-    {
-      "regex": ".*",
-      "template": ""
-    }
-  ],
+  "file_templates": [],
   "syntax_highlighting": true,
   "syntax_highlighting_mobile": false,
   "enabled_templates_hotkeys": [],
-  "startup_templates": []
+  "startup_templates": [],
+  "intellisense_render": "1",
+  "ignore_folders_on_creation": []
 }

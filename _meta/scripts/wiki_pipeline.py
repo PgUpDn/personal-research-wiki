@@ -17,7 +17,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 VENV_SITE_PACKAGES = sorted((PROJECT_ROOT / ".venv/lib").glob("python*/site-packages"), reverse=True)
@@ -599,8 +599,8 @@ CONCEPTS = [
         "title": "Harness Engineering",
         "group": "Agents and Reasoning",
         "description": "designing repositories, tests, tools, context, and feedback loops so coding agents can execute substantial engineering work reliably",
-        "aliases": ["harness engineering", "agent harness", "agent-first engineering", "coding agent", "full software engineer", "pin history", "seed baseline", "operator pin history"],
-        "related": ["ai-agents", "large-language-models", "control-and-automation", "visual-pair-review-harness", "provenance-legend"],
+        "aliases": ["harness engineering", "agent harness", "agent-first engineering", "coding agent", "full software engineer", "pin history", "seed baseline", "operator pin history", "evidence chain hygiene"],
+        "related": ["ai-agents", "large-language-models", "control-and-automation", "visual-pair-review-harness", "provenance-legend", "pre-registered-gate-outcome"],
     },
     {
         "slug": "visual-pair-review-harness",
@@ -626,7 +626,42 @@ CONCEPTS = [
         "aliases": ["render-registered reconstruction", "reconstruction from official renders", "bundle adjustment with datum constraints", "tie points", "highlight carving", "support-surface carving", "visual hull trim", "page iou", "depth-order agreement", "camera resection", "resection of single renders", "held-out gate", "member ribbon", "near and far page iou"],
         "related": ["cad-and-geometry-models", "visual-pair-review-harness", "provenance-legend", "harness-engineering", "engineering-drawing-understanding", "multi-agent-systems"],
     },
+    {
+        "slug": "pre-registered-gate-outcome",
+        "title": "Pre-Registered Gate Outcome",
+        "group": "Agents and Reasoning",
+        "description": "fixing what a gate's results mean before the evidence exists: thresholds taken from the source and frozen before any candidate, every foreseeable instrument outcome (including the instrument itself failing) mapped to a named class, and the acceptance rules for combining partial or parallel results written into the contract, so that an unforeseen result keeps the gate failed and its repair is registered as a new contract version before the next run instead of being argued past once the numbers are known",
+        "aliases": ["pre-registered gate outcome", "pre-registered gate", "pre-registered rule", "pre-registered branch", "pre-registered thresholds", "thresholds pre-registered", "merge acceptance rules", "outcome class registered before the run", "built-geometry gates"],
+        "related": ["harness-engineering", "visual-pair-review-harness", "render-registered-reconstruction", "provenance-legend", "benchmarks-and-evaluation"],
+    },
 ]
+
+CONCEPTS.extend([
+    {
+        "slug": "measurement-evidence-and-uncertainty",
+        "title": "Measurement Evidence and Uncertainty",
+        "group": "Data and Evaluation",
+        "description": "traceable measurement evidence, identifiability, correlated uncertainty and decision rules for reconstruction from dimensions, photographs and renders",
+        "aliases": ["measurement evidence and uncertainty", "metrological traceability", "image metrology uncertainty"],
+        "related": ["uncertainty-quantification", "provenance-legend", "render-registered-reconstruction", "image-registration-for-cad-reconstruction", "pre-registered-gate-outcome"],
+    },
+    {
+        "slug": "image-registration-for-cad-reconstruction",
+        "title": "Image Registration for CAD Reconstruction",
+        "group": "Data and Evaluation",
+        "description": "metric camera registration, semantic landmarks, pose degeneracy, scale observability and held-out assessment for CAD reconstruction from official images",
+        "aliases": ["image registration for cad reconstruction", "metric camera registration", "close-up registration protocol"],
+        "related": ["render-registered-reconstruction", "measurement-evidence-and-uncertainty", "cad-and-geometry-models", "visual-pair-review-harness"],
+    },
+    {
+        "slug": "cad-geometry-and-interference-validation",
+        "title": "CAD Geometry and Interference Validation",
+        "group": "Data and Evaluation",
+        "description": "separating representation validity, geometric measurement, interference coverage and evidence of physical fidelity, with versioned kernel and mesh corroboration",
+        "aliases": ["cad geometry and interference validation", "interference coverage protocol", "brep measurement corroboration"],
+        "related": ["cad-and-geometry-models", "measurement-evidence-and-uncertainty", "image-registration-for-cad-reconstruction", "pre-registered-gate-outcome", "harness-engineering"],
+    },
+])
 
 CONCEPTS_BY_SLUG = {concept["slug"]: concept for concept in CONCEPTS}
 
@@ -1578,6 +1613,27 @@ def frontmatter_list(markdown_text: str, key: str) -> list[str]:
     return [value for value in values if value]
 
 
+def verified_pdf_cache_frontmatter(markdown_text: str) -> str:
+    """Opt in to declared bibliography only for explicitly verified PDF caches."""
+    match = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", markdown_text, re.DOTALL)
+    if not match:
+        return ""
+    frontmatter = match.group(1)
+    if (
+        frontmatter_scalar(frontmatter, "note_type") != "source_cache"
+        or frontmatter_scalar(frontmatter, "source_kind") != "raw_pdf"
+    ):
+        return ""
+    marker = frontmatter_scalar(frontmatter, "bibliographic_metadata_source") or ""
+    if re.search(r"\s", marker):
+        return ""
+    try:
+        parsed = urlsplit(marker)
+    except ValueError:
+        return ""
+    return frontmatter if parsed.scheme in {"http", "https"} and parsed.netloc else ""
+
+
 def source_filename_parts(source_path: Path) -> dict[str, str | None]:
     parts = [part.strip() for part in source_path.stem.split(" - ", 2)]
     if len(parts) == 3 and re.fullmatch(r"\d{4}", parts[1]):
@@ -1892,8 +1948,11 @@ def patent_title_candidate(markdown_text: str) -> str:
 
 
 def detect_title(markdown_text: str, source_path: Path) -> str:
+    verified_frontmatter = verified_pdf_cache_frontmatter(markdown_text)
     frontmatter_match = re.search(r"^title:\s*(.+)$", markdown_text, re.MULTILINE)
     frontmatter_title = frontmatter_match.group(1).strip().strip('"') if frontmatter_match else ""
+    if verified_frontmatter:
+        frontmatter_title = frontmatter_scalar(verified_frontmatter, "title") or ""
     title_hint = paper_title_from_name(source_path.name)
     is_pdf_source = source_path.suffix.lower() == ".pdf"
     if is_pdf_source:
@@ -1908,7 +1967,10 @@ def detect_title(markdown_text: str, source_path: Path) -> str:
         and frontmatter_title.count("|") < 2
         and not re.fullmatch(r"Pages? \d+(?:-\d+)?", frontmatter_title, re.IGNORECASE)
     )
-    if frontmatter_valid and not (is_pdf_source and title_hint):
+    if frontmatter_valid and (
+        verified_frontmatter and frontmatter_title.lower() not in {"null", "none", "~"}
+        or not (is_pdf_source and title_hint)
+    ):
         return frontmatter_title
     patent_title = patent_title_candidate(markdown_text)
     if patent_title:
@@ -2177,6 +2239,9 @@ def github_link_label(url: str) -> str:
 
 
 def extract_doi(markdown_text: str) -> str | None:
+    declared = frontmatter_scalar(verified_pdf_cache_frontmatter(markdown_text), "doi") or ""
+    if re.fullmatch(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", declared, re.IGNORECASE):
+        return declared
     region = bibliographic_region(markdown_text, max_lines=80)
     match = re.search(r"\b(10\.\d{4,9}/[-._;()/:A-Z0-9]+)\b", region, re.IGNORECASE)
     if match:
@@ -2185,6 +2250,9 @@ def extract_doi(markdown_text: str) -> str | None:
 
 
 def extract_arxiv_id(markdown_text: str) -> str | None:
+    declared = frontmatter_scalar(verified_pdf_cache_frontmatter(markdown_text), "arxiv_id") or ""
+    if re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", declared, re.IGNORECASE):
+        return declared
     body = bibliographic_region(markdown_text, max_lines=80)
     patterns = [
         r"arxiv[:\s]+(\d{4}\.\d{4,5}(?:v\d+)?)",
@@ -2224,6 +2292,9 @@ def candidate_venue_lines(markdown_text: str) -> list[str]:
 
 
 def extract_venue(markdown_text: str, doi: str | None = None, arxiv_id: str | None = None) -> str | None:
+    declared = frontmatter_scalar(verified_pdf_cache_frontmatter(markdown_text), "venue") or ""
+    if declared and declared.lower() not in {"null", "none", "~"}:
+        return normalize_text(declared)
     title_line = normalize_text(detect_title(markdown_text, Path("source.md"))).lower()
     for line in candidate_venue_lines(markdown_text):
         candidate = clean_markdown_candidate(line)
@@ -3202,6 +3273,7 @@ def save_state(root: Path, state: dict[str, Any]) -> None:
 
 def build_source_profile(root: Path, logical_path: Path, content_path: Path, source_kind: str) -> dict[str, Any]:
     text = read_text(content_path)
+    verified_frontmatter = verified_pdf_cache_frontmatter(text) if source_kind == "raw_pdf" else ""
     tracked_path = content_path if content_path.exists() else logical_path
     title = normalize_page_title(detect_title(text, logical_path))
     abstract = extract_abstract(text)
@@ -3212,13 +3284,20 @@ def build_source_profile(root: Path, logical_path: Path, content_path: Path, sou
     transcription_mode = cache_transcription_mode(text) if source_kind in {"raw_pdf", "raw_tex"} else "raw_markdown"
     sanitized_artifact_blocks = int(frontmatter_scalar(text, "sanitized_artifact_blocks") or 0)
     reconstructed_mermaid_blocks = int(frontmatter_scalar(text, "reconstructed_mermaid_blocks") or 0)
-    section_index = extract_section_headings(text, logical_path)
+    section_index = (
+        frontmatter_list(verified_frontmatter, "section_index") if verified_frontmatter else []
+    ) or extract_section_headings(text, logical_path)
     body_signal = concept_body_signal(text, source_kind) if source_kind == "raw_markdown" or not abstract else ""
     concept_text = "\n\n".join(
         bit for bit in [title, abstract, "\n".join(section_index[:10]), body_signal]
         if bit
     )
     concepts = matched_concepts(concept_text)
+    if verified_frontmatter:
+        concepts = dedupe_preserve_order([
+            *concepts,
+            *[slug for slug in frontmatter_list(verified_frontmatter, "concepts") if slug in CONCEPTS_BY_SLUG],
+        ])
     if not concepts:
         concepts = ["scientific-machine-learning"]
     source_rel = logical_path.relative_to(root).as_posix()
@@ -3230,7 +3309,14 @@ def build_source_profile(root: Path, logical_path: Path, content_path: Path, sou
     citation_key = derive_citation_key(title, logical_path, authors, year)
     page_count = page_count_for_pdf(root, logical_path) if source_kind == "raw_pdf" else None
     image_dir = page_image_directory_rel(root, logical_path) if source_kind == "raw_pdf" else None
+    if verified_frontmatter:
+        declared_count = frontmatter_scalar(verified_frontmatter, "page_count") or ""
+        if declared_count.isdigit() and int(declared_count) > 0:
+            page_count = int(declared_count)
+        image_dir = frontmatter_scalar(verified_frontmatter, "page_image_dir") or ""
     aliases = source_page_aliases(title, citation_key)
+    if verified_frontmatter:
+        aliases = dedupe_preserve_order([*aliases, *frontmatter_list(verified_frontmatter, "aliases")])
     tags = ["research/source", f"source/{source_kind.replace('_', '-')}"]
     if source_kind in {"raw_pdf", "raw_tex"}:
         tags.append(f"transcription/{transcription_mode.replace('_', '-')}")
@@ -3529,7 +3615,7 @@ def source_page_content(profile: dict[str, Any], compile_date: str) -> str:
     )
     if profile.get("content_path") and profile["content_path"] != profile["source"]:
         lines.append(f"cache_path: {json.dumps(profile['content_path'], ensure_ascii=False)}")
-    if profile.get("page_image_dir"):
+    if profile.get("page_image_dir") is not None:
         lines.append(f"page_image_dir: {json.dumps(profile['page_image_dir'], ensure_ascii=False)}")
     if profile.get("page_count"):
         lines.append(f"page_count: {profile['page_count']}")
@@ -3618,7 +3704,9 @@ def note_blurb(text: str, fallback: str = "No summary yet.") -> str:
         snippets.append(stripped)
         if len(" ".join(snippets)) > 260:
             break
-    return trim_summary(" ".join(snippets) or fallback, limit=160)
+    summary = trim_summary(" ".join(snippets) or fallback, limit=160)
+    # A truncated wikilink must not consume the following row's link during lint/export.
+    return re.sub(r"\[\[([^\]]*)$", r"\1", summary)
 
 
 def collect_derived_notes(root: Path) -> list[dict[str, str]]:

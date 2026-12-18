@@ -114,6 +114,22 @@ The default [Zotero data directory](https://www.zotero.org/support/zotero_data) 
 
 The `ask` and local HTML Q&A commands invoke `codex exec` in an ephemeral, read-only sandbox. Install a current [Codex CLI](https://learn.chatgpt.com/docs/codex-cli), run `codex login`, and choose ChatGPT sign-in. The integration intentionally rejects API-key authentication so Q&A cannot silently switch from ChatGPT subscription access to usage-based API billing. See the official [authentication guide](https://learn.chatgpt.com/docs/auth) and [non-interactive mode reference](https://learn.chatgpt.com/docs/non-interactive-mode).
 
+## Portable Exports
+
+`wiki_cli.py export-okf --root .` refreshes `output/okf/` and `output/research-wiki-okf.zip`. HTML export refreshes the same bundle and includes its ZIP in the download page.
+
+To include linked project evidence stored outside this repository, configure named directories in `_meta/config.json`:
+
+```json
+{
+  "okf_external_roots": {
+    "helix": "/path/to/HELIX_cad2struct/outputs"
+  }
+}
+```
+
+The exporter follows referenced files within those directories and preserves their relative directory structure under `sources/external/<name>/`. Markdown documents become evidence snapshots, while linked attachments and available local HTML resources are included alongside them. Exported links and provenance point to the bundled copies; original files remain untouched. The manifest records the source and exported file hashes and any unavailable dependencies. Missing resources in an existing web capture are recorded without fetching them from the Internet.
+
 ## Obsidian Integration
 
 - Graph view is enabled for browsing the wiki structure visually.

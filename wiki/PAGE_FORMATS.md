@@ -3,12 +3,12 @@ title: "Page Formats"
 aliases:
   - "Page Formats"
 note_type: "system"
-last_compiled: 2026-09-30
+last_compiled: 2026-12-18
 ---
 
 # Page Formats
 
-- Last refreshed: 2026-09-30
+- Last refreshed: 2026-12-18
 - Schema version: `research-wiki-pdf-v1`
 
 ## Design Goals

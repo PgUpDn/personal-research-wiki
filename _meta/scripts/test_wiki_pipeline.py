@@ -231,6 +231,116 @@ class MarkItDownTitleDetectionTest(unittest.TestCase):
         )
 
 
+class VerifiedPdfCacheMetadataTest(unittest.TestCase):
+    ADAS_CACHE = (
+        "---\n"
+        'title: "Automated Design of Agentic Systems"\n'
+        "note_type: source_cache\n"
+        "source_kind: raw_pdf\n"
+        'bibliographic_metadata_source: "https://proceedings.iclr.cc/paper/example"\n'
+        "authors:\n"
+        '  - "Shengran Hu"\n'
+        '  - "Cong Lu"\n'
+        '  - "Jeff Clune"\n'
+        "year: 2025\n"
+        'venue: "International Conference on Learning Representations"\n'
+        'doi: "10.48550/arXiv.2408.08435"\n'
+        'arxiv_id: "2408.08435v2"\n'
+        'page_count: 34\n'
+        'page_image_dir: ""\n'
+        "aliases:\n"
+        '  - "ADAS"\n'
+        "concepts:\n"
+        '  - "multi-agent-systems"\n'
+        '  - "unknown-concept"\n'
+        "section_index:\n"
+        '  - "1 Introduction"\n'
+        '  - "3 Our Algorithm: Meta Agent Search"\n'
+        "---\n\n"
+        "## Extracted Markdown\n\n"
+        "# Automated Design of Agentic Systems\n\n"
+        "## Abstract\n\n"
+        "Agentic systems use language models to search executable architectures.\n"
+    )
+
+    def build_pdf_profile(self, filename: str, cache_text: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logical_path = root / "raw" / filename
+            logical_path.parent.mkdir()
+            logical_path.write_bytes(b"immutable PDF fixture")
+            cache_path = root / "_meta/converted_sources/paper.md"
+            cache_path.parent.mkdir(parents=True)
+            cache_path.write_text(cache_text, encoding="utf-8")
+            profile = wiki_pipeline.build_source_profile(root, logical_path, cache_path, "raw_pdf")
+            self.assertEqual(logical_path.read_bytes(), b"immutable PDF fixture")
+            return profile
+
+    def test_verified_metadata_survives_short_acronym_filename(self) -> None:
+        profile = self.build_pdf_profile("ADAS.pdf", self.ADAS_CACHE)
+
+        self.assertEqual(profile["title"], "Automated Design of Agentic Systems")
+        self.assertEqual(profile["authors"], ["Shengran Hu", "Cong Lu", "Jeff Clune"])
+        self.assertEqual(profile["year"], 2025)
+        self.assertEqual(profile["venue"], "International Conference on Learning Representations")
+        self.assertEqual(profile["doi"], "10.48550/arXiv.2408.08435")
+        self.assertEqual(profile["arxiv_id"], "2408.08435v2")
+        self.assertEqual(profile["page_count"], 34)
+        self.assertIn('page_image_dir: ""', wiki_pipeline.source_page_content(profile, "2026-10-16"))
+        self.assertIn("ADAS", profile["aliases"])
+        self.assertIn("ai-agents", profile["concepts"])
+        self.assertIn("multi-agent-systems", profile["concepts"])
+        self.assertNotIn("unknown-concept", profile["concepts"])
+        self.assertEqual(profile["section_index"], ["1 Introduction", "3 Our Algorithm: Meta Agent Search"])
+
+    def test_verified_cache_preserves_former_emcoop_alias(self) -> None:
+        title = "COOP²: Defining, Observing, and Repairing Cooperation in LLM Multi-Agent Systems"
+        cache = self.ADAS_CACHE.replace("Automated Design of Agentic Systems", title).replace(
+            '  - "ADAS"\n', '  - "EmCoop"\n  - "COOP²"\n  - "EmCoop"\n'
+        )
+        profile = self.build_pdf_profile("EmCoop.pdf", cache)
+
+        self.assertEqual(profile["title"], title)
+        self.assertIn("COOP²", profile["aliases"])
+        self.assertEqual(profile["aliases"].count("EmCoop"), 1)
+
+    def test_unmarked_cache_keeps_existing_metadata_detection(self) -> None:
+        cache = self.ADAS_CACHE.replace(
+            'bibliographic_metadata_source: "https://proceedings.iclr.cc/paper/example"\n', ""
+        )
+        profile = self.build_pdf_profile("ADAS.pdf", cache)
+
+        self.assertEqual(profile["title"], "ADAS")
+        self.assertIsNone(profile["doi"])
+        self.assertIsNone(profile["arxiv_id"])
+        self.assertIsNone(profile["venue"])
+        self.assertNotIn("ADAS", profile["aliases"])
+        self.assertNotIn("multi-agent-systems", profile["concepts"])
+
+    def test_invalid_declared_identifiers_fall_back_to_extracted_bibliography(self) -> None:
+        cache = self.ADAS_CACHE.replace("10.48550/arXiv.2408.08435", "not-a-doi").replace(
+            "2408.08435v2", "not-an-arxiv-id"
+        ) + "\narXiv:2604.00722v1\nhttps://doi.org/10.48550/arXiv.2604.00722\n"
+
+        self.assertEqual(wiki_pipeline.extract_doi(cache), "10.48550/arXiv.2604.00722")
+        self.assertEqual(wiki_pipeline.extract_arxiv_id(cache), "2604.00722v1")
+
+    def test_marker_requires_pdf_cache_frontmatter_and_valid_source_url(self) -> None:
+        for cache in (
+            self.ADAS_CACHE.replace("source_kind: raw_pdf", "source_kind: raw_tex"),
+            self.ADAS_CACHE.replace("note_type: source_cache", "note_type: source"),
+            self.ADAS_CACHE.replace("https://proceedings.iclr.cc/paper/example", "not-a-url"),
+            self.ADAS_CACHE.split("---\n", 2)[-1] + self.ADAS_CACHE,
+        ):
+            with self.subTest(cache=cache[:150]):
+                self.assertEqual(wiki_pipeline.verified_pdf_cache_frontmatter(cache), "")
+
+    def test_note_blurb_does_not_leave_a_dangling_wikilink(self) -> None:
+        text = "# Note\n\n" + "Context " * 18 + "[[A long linked checkpoint title that exceeds the summary limit]]"
+        summary = wiki_pipeline.note_blurb(text)
+        self.assertNotIn("[[", summary)
+
+
 class SourceCanonicalizationTest(unittest.TestCase):
     def test_title_equivalent_source_variants_merge_into_one_canonical_profile(self) -> None:
         profiles = {
